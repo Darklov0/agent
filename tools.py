@@ -1,7 +1,12 @@
 from datetime import date
+import logging
+import math
+import re
 from typing import Any, Dict
 
 import requests
+
+LOGGER = logging.getLogger(__name__)
 
 
 class ToolRegistry:
@@ -33,9 +38,13 @@ class ToolRegistry:
             return self._tools[name](**args)
         except requests.RequestException as exc:
             return {"error": f"Network/tool request failed: {exc}", "code": "NETWORK_ERROR"}
-        except (TypeError, ValueError, KeyError) as exc:
+        except (TypeError, ValueError) as exc:
             return {"error": f"Invalid tool parameters: {exc}", "code": "INVALID_PARAMETERS"}
+        except KeyError as exc:
+            LOGGER.exception("Tool response was missing an expected field")
+            return {"error": f"Tool response was incomplete: {exc}", "code": "INVALID_RESPONSE"}
         except Exception as exc:
+            LOGGER.exception("Unexpected tool failure")
             return {"error": f"Unexpected tool failure: {exc}", "code": "TOOL_ERROR"}
 
     def weather_forecast(self, city: str, days: int = 3) -> Dict[str, Any]:
@@ -50,7 +59,7 @@ class ToolRegistry:
         """
         if not isinstance(city, str) or not city.strip():
             raise ValueError("city must be a non-empty string")
-        if not isinstance(days, int) or not 1 <= days <= 7:
+        if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 7:
             raise ValueError("days must be an integer from 1 through 7")
 
         geo = requests.get(
@@ -60,7 +69,7 @@ class ToolRegistry:
         )
         geo.raise_for_status()
         geo_data = geo.json()
-        if not geo_data.get("results"):
+        if not isinstance(geo_data, dict) or not geo_data.get("results"):
             return {"error": f"City '{city}' was not found", "code": "EMPTY_RESULT"}
 
         location = geo_data["results"][0]
@@ -77,24 +86,31 @@ class ToolRegistry:
         )
         weather.raise_for_status()
         data = weather.json()
+        if not isinstance(data, dict) or not isinstance(data.get("daily"), dict):
+            return {"error": "Weather service returned no forecast", "code": "EMPTY_RESULT"}
+        daily = data["daily"]
+        forecast_rows = zip(
+            daily.get("time", []),
+            daily.get("weather_code", []),
+            daily.get("temperature_2m_max", []),
+            daily.get("temperature_2m_min", []),
+        )
+        forecasts = [
+            {
+                "date": forecast_date,
+                "weather_code": code,
+                "temperature_max": maximum,
+                "temperature_min": minimum,
+            }
+            for forecast_date, code, maximum, minimum in forecast_rows
+        ]
+        if not forecasts:
+            return {"error": "Weather service returned no forecast", "code": "EMPTY_RESULT"}
         return {
             "city": location["name"],
             "country": location.get("country"),
             "timezone": data["timezone"],
-            "daily": [
-                {
-                    "date": forecast_date,
-                    "weather_code": code,
-                    "temperature_max": maximum,
-                    "temperature_min": minimum,
-                }
-                for forecast_date, code, maximum, minimum in zip(
-                    data["daily"]["time"],
-                    data["daily"]["weather_code"],
-                    data["daily"]["temperature_2m_max"],
-                    data["daily"]["temperature_2m_min"],
-                )
-            ],
+            "daily": forecasts,
         }
 
     def currency_convert(
@@ -102,39 +118,71 @@ class ToolRegistry:
     ) -> Dict[str, Any]:
         """
         Name: currency_convert
-        Description: Converts an amount using the European Central Bank daily exchange rates.
+        Description: Converts an amount using Frankfurter reference exchange rates.
         Parameters:
-          amount: Positive numeric amount.
+          amount: Non-negative numeric amount.
           from_currency: Three-letter source ISO currency code.
           to_currency: Three-letter destination ISO currency code.
         Returns:
           The source amount, converted amount, exchange rate, and source date.
         """
-        if not isinstance(amount, (int, float)) or isinstance(amount, bool) or amount < 0:
+        try:
+            finite_amount = math.isfinite(amount)
+        except (OverflowError, TypeError):
+            finite_amount = False
+        if (
+            not isinstance(amount, (int, float))
+            or isinstance(amount, bool)
+            or not finite_amount
+            or amount < 0
+        ):
             raise ValueError("amount must be a non-negative number")
-        if not isinstance(from_currency, str) or len(from_currency) != 3:
+        if not isinstance(from_currency, str) or not re.fullmatch(r"[A-Za-z]{3}", from_currency):
             raise ValueError("from_currency must be a three-letter currency code")
-        if not isinstance(to_currency, str) or len(to_currency) != 3:
+        if not isinstance(to_currency, str) or not re.fullmatch(r"[A-Za-z]{3}", to_currency):
             raise ValueError("to_currency must be a three-letter currency code")
 
         source = from_currency.upper()
         target = to_currency.upper()
         response = requests.get(
-            "https://api.frankfurter.app/latest",
-            params={"amount": amount, "from": source, "to": target},
+            f"https://api.frankfurter.dev/v2/rate/{source.lower()}/{target.lower()}",
             timeout=15,
         )
+        if response.status_code in {404, 422}:
+            try:
+                error_data = response.json()
+            except requests.exceptions.JSONDecodeError:
+                error_data = {}
+            error = error_data.get("message") if isinstance(error_data, dict) else None
+            return {
+                "error": error or "Unsupported currency code or currency pair",
+                "code": "INVALID_PARAMETERS",
+            }
         response.raise_for_status()
         data = response.json()
-        converted = data["rates"][target]
-        rate = converted / amount if amount else 0
+        if not isinstance(data, dict):
+            return {"error": "Exchange service returned an invalid response", "code": "INVALID_RESPONSE"}
+        rate = data.get("rate")
+        if (
+            not isinstance(rate, (int, float))
+            or isinstance(rate, bool)
+            or not math.isfinite(rate)
+            or rate <= 0
+        ):
+            return {"error": "Exchange service returned an invalid rate", "code": "INVALID_RESPONSE"}
+        converted = amount * rate
+        if not math.isfinite(converted):
+            return {"error": "Converted amount is outside the supported numeric range", "code": "INVALID_PARAMETERS"}
+        rate_date = data.get("date")
+        if not isinstance(rate_date, str) or not rate_date:
+            return {"error": "Exchange service returned no rate date", "code": "INVALID_RESPONSE"}
         return {
             "amount": amount,
             "from": source,
             "to": target,
             "converted": converted,
             "rate": rate,
-            "date": data["date"],
+            "date": rate_date,
         }
 
     def create_itinerary(
@@ -152,7 +200,7 @@ class ToolRegistry:
         """
         if not isinstance(destination, str) or not destination.strip():
             raise ValueError("destination must be a non-empty string")
-        if not isinstance(days, int) or not 1 <= days <= 30:
+        if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 30:
             raise ValueError("days must be an integer from 1 through 30")
         if not isinstance(interests, str):
             raise ValueError("interests must be a string")
